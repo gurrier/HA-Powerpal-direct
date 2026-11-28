@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
@@ -25,7 +25,7 @@ from custom_components.powerpal_direct.const import (
     CONF_PULSES_PER_KWH,
     DOMAIN,
 )
-from custom_components.powerpal_direct.coordinator import PowerpalCoordinator
+from custom_components.powerpal_direct.coordinator import PowerpalCoordinator, _describe_gap
 from custom_components.powerpal_direct.energy import EnergyState
 from custom_components.powerpal_direct.protocol import HistoryRange, Measurement
 
@@ -421,6 +421,40 @@ async def test_a_drop_just_after_connecting_is_not_a_stall(hass: HomeAssistant, 
     coordinator._connected_at = time.monotonic() - 100
     coordinator._note_drop()
     assert coordinator._drop_reason == "the link dropped"
+
+
+async def test_a_drop_while_home_assistant_stops_is_not_a_stall(hass: HomeAssistant) -> None:
+    coordinator = make_coordinator(hass)
+    coordinator.data.connected = True
+    coordinator._connected_at = time.monotonic() - 100
+    hass.set_state(CoreState.stopping)
+    try:
+        coordinator._note_drop()
+    finally:
+        hass.set_state(CoreState.running)
+    assert coordinator._drop_reason is None
+
+
+async def test_home_assistant_stopping_ends_the_connection_loop(hass: HomeAssistant) -> None:
+    coordinator = make_coordinator(hass)
+    coordinator._async_on_hass_stop(MagicMock())
+    assert coordinator._stopping
+    assert coordinator._wake.is_set()
+
+
+async def test_a_short_gap_is_reported_in_seconds(hass: HomeAssistant) -> None:
+    coordinator = make_coordinator(hass)
+    coordinator._drop_reason = "the link dropped"
+    coordinator._drop_since = time.time() - 25
+    coordinator._report_recovered_stall()
+    assert coordinator.data.last_stall == "25 s gap: the link dropped"
+
+
+def test_gap_wording() -> None:
+    assert _describe_gap(0.4) == "1 s"
+    assert _describe_gap(25) == "25 s"
+    assert _describe_gap(150) == "2 min"
+    assert _describe_gap(3 * 3600) == "3.0 h"
 
 
 async def test_connected_via_follows_the_slot_holding_the_connection(hass: HomeAssistant, device: FakePowerpal) -> None:

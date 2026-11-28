@@ -18,7 +18,8 @@ from bleak.exc import BleakError
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
 from homeassistant.helpers.event import async_track_time_change, async_track_time_interval
@@ -264,6 +265,8 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
             )
         )
         self._unsubs.append(async_track_time_change(self.hass, self._async_midnight, hour=0, minute=0, second=0))
+        # A restart isn't a stall: stop reconnecting, and don't record the drop it causes.
+        self._unsubs.append(self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_on_hass_stop))
         self.config_entry.async_create_background_task(
             self.hass, self._async_run(), f"{DOMAIN} {self.address} connection"
         )
@@ -277,6 +280,11 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
         if self._client is not None:
             await self._client.disconnect()
         await self._store.async_save(self.energy.state.as_dict())
+
+    @callback
+    def _async_on_hass_stop(self, _event: Event) -> None:
+        self._stopping = True
+        self._wake.set()
 
     async def async_set_connection_enabled(self, enabled: bool) -> None:
         """Hold the Powerpal's connection, or let go of it and stay away."""
@@ -453,7 +461,7 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
     def _note_drop(self) -> None:
         """Remember why a live connection ended, unless it was meant to."""
         intentional, self._intentional_drop = self._intentional_drop, False
-        if not self.data.connected or not self.persistent or self._stopping or intentional:
+        if not self.data.connected or not self.persistent or self._stopping or self.hass.is_stopping or intentional:
             return
         if (
             self._drop_reason is None
@@ -955,6 +963,8 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
 
 
 def _describe_gap(seconds: float) -> str:
+    if seconds < 60:
+        return f"{max(1, round(seconds))} s"
     minutes = round(seconds / 60)
     if minutes < 120:
         return f"{minutes} min"
