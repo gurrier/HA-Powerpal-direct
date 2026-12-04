@@ -14,7 +14,7 @@ from bleak.exc import BleakError
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 
 from custom_components.powerpal_direct.client import DeviceIdentity, PowerpalAuthError
-from custom_components.powerpal_direct.protocol import RECORD_INTERVAL_S, HistoryRange, Measurement
+from custom_components.powerpal_direct.protocol import RECORD_INTERVAL_S, HistoryRange, Measurement, PulseTiming
 
 ADDRESS = "DF:5C:55:00:00:01"
 PAIRING_CODE = 123123
@@ -55,6 +55,9 @@ class FakePowerpal:
         # Sent ahead of the history reply, as if a live reading crossed it in flight.
         self.live_during_history: list[Measurement] = []
         self.client: FakeClient | None = None
+        # Pulse timing as a Refresh reads it; None stands for firmware without it.
+        self.pulse_timing: PulseTiming | None = PulseTiming(interval_ms=467, since_last_ms=359)
+        self.pulse_timing_reads = 0
 
     def add_minutes(self, start: int, count: int, pulses: int = 5) -> None:
         for i in range(count):
@@ -132,6 +135,12 @@ class FakeClient:
 
     async def set_time(self, timestamp: int) -> None:
         self.device.clock_writes.append(timestamp)
+
+    async def read_pulse_timing(self) -> PulseTiming | None:
+        if not self._connected:
+            raise BleakError("Not connected")
+        self.device.pulse_timing_reads += 1
+        return self.device.pulse_timing
 
     def notify(self, measurement: Measurement) -> None:
         """Send a measurement notification, as the Powerpal does every reading."""

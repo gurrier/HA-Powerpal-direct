@@ -113,9 +113,10 @@ Named after the ESP32 gateway's entities, so they're familiar if you're moving f
 
 | Entity | Description |
 |---|---|
-| Power | Average power over the latest one-minute reading, in W |
+| Power | Average power over the latest one-minute reading, in W. Its `measured_over` attribute says what the figure covers; see [Refresh](#refreshing-power-on-demand) |
 | Total Energy | Lifetime total in kWh, kept across restarts. For the Energy dashboard, the hourly statistic is better: see [Energy dashboard](#energy-dashboard) |
 | Daily Energy | Total since local midnight, in kWh |
+| Half-Hour Energy | Energy so far in the current clock half hour, in kWh, booked by each reading's own time. For demand tariffs; see [Half-hour energy](#half-hour-energy-for-demand-tariffs) |
 | Timestamp | Time of the newest reading counted, from the Powerpal's own clock |
 | Pulses | Meter pulses counted in the latest one-minute reading |
 | Watt Hours | Energy in the latest reading, in whole Wh |
@@ -132,10 +133,70 @@ Named after the ESP32 gateway's entities, so they're familiar if you're moving f
 | Connectivity | Whether Home Assistant currently holds the Powerpal's connection |
 | Clock Offset | How far the Powerpal's clock is behind Home Assistant's (negative: ahead), in seconds, worked out from when readings arrive. A second or two is normal delivery time |
 | Connected Via | The Bluetooth adapter or proxy holding the connection, e.g. `hci0 (18:1D:EA:F5:66:6B)`. Its history shows whenever the connection moves between them. Each one bonds with the Powerpal separately, so frequent moves are worth avoiding |
+| Refresh | Measures power right now from the Powerpal's pulse timing, instead of waiting for the next one-minute reading; see [Refresh](#refreshing-power-on-demand) |
 | Reconnect | Drops the connection and reconnects straight away |
 
 Disabled by default: **Oldest Stored Reading** (how far back the Powerpal's history goes)
 and **Set Clock** (sets the Powerpal's clock now; it's normally kept right automatically).
+
+### Refreshing power on demand
+
+A reading covers the minute before it arrives, so after switching a big load on or off,
+Power takes up to a minute to show it. **Refresh** asks the Powerpal for the time between
+its last two meter pulses, which gives the power at that moment, and Power shows that
+figure until the next reading replaces it. It takes a second or two. If no pulse has come
+for longer than that interval, the load has dropped, and Power shows the most it can now
+be, worked out from the time since the last pulse. The same happens on connecting, so
+Power is there seconds after a restart instead of a minute later.
+
+Power's `measured_over` attribute tells the two apart: `1 min` for a reading, or something
+like `0.47 s between the last two pulses` or `12.0 s since the last pulse, so at most this`
+after a Refresh. Pressing Refresh within 5 seconds of the last one keeps that reading.
+
+Automations can press it, which is the point. An automation that triggers when the car
+charger, hot water or air conditioner changes state and presses Refresh has the new
+household figure within seconds, instead of a minute later: useful under a demand tariff,
+where the cost is set by the highest half-hour average. The generic
+`homeassistant.update_entity` action on the Power sensor does the same as the button.
+A Refresh is two short reads over the connection already held, so it costs the Powerpal's
+battery less than one of its ordinary readings does.
+
+### Half-hour energy for demand tariffs
+
+A demand tariff bills the highest half-hour average in the month, so what matters is the
+energy in each clock half hour as the meter sees it. A utility meter on Total Energy can't
+quite give that: it files energy by when it arrives, and the reading for the 29th minute
+arrives 13 seconds after the half hour ends, so it lands in the next one. After an outage,
+everything recovered lands in whichever half hour catch-up happens in.
+
+**Half-Hour Energy** books each reading to the half hour its own timestamp falls in, the
+same way Daily Energy books by day, so both of those are right. It resets on the clock at
+:00 and :30 (its `last_reset`), and its attributes carry what an automation needs:
+
+| Attribute | Meaning |
+|---|---|
+| `period_start`, `period_end` | The half hour being counted |
+| `records_to` | Where counted energy ends. The minute in progress isn't in any reading yet; multiply Power by the time since this to estimate it |
+| `last_period`, `last_period_kw` | The finished half hour before this one, in kWh and as its average demand in kW |
+| `last_period_start` | Which half hour that was |
+
+`last_period` is final about 15 seconds after the boundary, once the boundary minute's
+reading has arrived, so an automation that records the peak should run at 20 to 30 seconds
+past rather than on the boundary. A catch-up that brings minutes from the previous half
+hour adds them to `last_period`; anything older goes only to the totals.
+
+To project where the current half hour will end, add Power times the time left, including
+the gap since `records_to`:
+
+```yaml
+{% set so_far = states('sensor.powerpal_half_hour_energy') | float(0) %}
+{% set kw = states('sensor.powerpal_power') | float(0) / 1000 %}
+{% set left_h = (as_datetime(state_attr('sensor.powerpal_half_hour_energy', 'period_end')) - now()).total_seconds() / 3600 %}
+{% set gap_h = (now() - as_datetime(state_attr('sensor.powerpal_half_hour_energy', 'records_to'))).total_seconds() / 3600 %}
+{{ (so_far + kw * (gap_h + left_h)) | round(3) }}
+```
+
+Press **Refresh** when a big load switches and `kw` is right within seconds.
 
 The gateway entities with no counterpart here are the ones about the ESP32 itself (Restart,
 ESPHome Version, Heap Free, WiFi Signal, Reset Reason, firmware update, the component
@@ -267,6 +328,12 @@ Things to know:
 4. **Stream** (when staying connected). Live readings keep arriving on `59DA0001`. If one
    shows minutes went missing while the link stayed up, those are fetched from history
    before it's counted. If readings stop altogether, the integration reconnects.
+5. **Refresh** (on request). `59DA0003` holds the milliseconds between the last two meter
+   pulses and `59DA0012` the milliseconds since the last one; both are plain reads. One
+   pulse is 1/*pulses per kWh* kWh, so the longer of the two spans gives the power now
+   (or, if the elapsed time is the longer, its upper bound). `59DA0003` notifies on each
+   pulse too, but the link's connection interval throttles those to one every second or
+   two at high load, so reading is both simpler and no less current.
 
 The last reading counted is saved with the totals, and every reading carries its own
 timestamp, so replaying history never counts a minute twice. Readings are booked to the day

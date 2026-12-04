@@ -27,6 +27,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
+from . import protocol
 from .client import DeviceIdentity, PowerpalAuthError, PowerpalBondError, PowerpalClient
 from .cloud import CloudUploader
 from .const import (
@@ -42,7 +43,7 @@ from .const import (
     DOMAIN,
     STORAGE_VERSION,
 )
-from .energy import EnergyAccumulator, EnergyState
+from .energy import EnergyAccumulator, EnergyState, interval_start_of
 from .gateway import GatewayEntities, async_last_gateway_readings
 from .hourly import HourlyEnergyStatistic
 from .protocol import RECORD_INTERVAL_S, HistoryRange, Measurement, PowerpalProtocolError
@@ -61,6 +62,9 @@ ADVERTISEMENT_WAIT_S = 300
 # reading is treated as dead and reconnected. Catch-up then fills the gap.
 STALE_GRACE_S = 150
 BATTERY_REFRESH_S = 3600
+# A Refresh this soon after the last one just keeps that reading: the two reads take a
+# second or two, and an automation firing on several entities at once needn't repeat them.
+REFRESH_REUSE_S = 5
 # The Powerpal sends no readings until its clock is set, and a new bond can clear it. Rather
 # than set it blindly (the ESP32 gateway did every 6 hours), it's set when that's needed:
 # - on connect, when the Powerpal's history is empty, as it is after a reset;
@@ -117,6 +121,13 @@ class PowerpalData:
     power_w: float | None = None
     # time.monotonic() when power_w was last set.
     power_updated: float | None = None
+    # The span power_w was measured over, in seconds: a record's minute (or a batch of
+    # them), or the time between two pulses after a Refresh.
+    power_measured_over_s: float | None = None
+    # Where power_w came from: "record", or after a Refresh "pulse_interval" (the time
+    # between the last two pulses) or "since_last_pulse" (no pulse for longer than that
+    # interval, so power_w is the most the load can be).
+    power_source: str | None = None
     last_pulses: int | None = None
     last_record: datetime | None = None
     history_oldest: datetime | None = None
@@ -185,6 +196,8 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
         # switched back on. The switch entity restores it across restarts.
         self.connection_enabled = True
         self._warned_passive_only = False
+        self._refresh_lock = asyncio.Lock()
+        self._refreshed_at: float | None = None
 
     @property
     def persistent(self) -> bool:
@@ -203,6 +216,15 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
     @property
     def daily_kwh(self) -> float:
         return self.energy.state.daily_pulses / self.pulses_per_kwh
+
+    @property
+    def half_hour_kwh(self) -> float:
+        return self.energy.state.interval_pulses / self.pulses_per_kwh
+
+    @property
+    def last_half_hour_kwh(self) -> float | None:
+        pulses = self.energy.state.last_interval_pulses
+        return None if pulses is None else pulses / self.pulses_per_kwh
 
     def watt_hours(self, pulses: int) -> int:
         """Energy in one reading, rounded to whole Wh as the gateway did."""
@@ -265,6 +287,7 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
             )
         )
         self._unsubs.append(async_track_time_change(self.hass, self._async_midnight, hour=0, minute=0, second=0))
+        self._unsubs.append(async_track_time_change(self.hass, self._async_half_hour, minute=[0, 30], second=0))
         # A restart isn't a stall: stop reconnecting, and don't record the drop it causes.
         self._unsubs.append(self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, self._async_on_hass_stop))
         self.config_entry.async_create_background_task(
@@ -309,6 +332,44 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
             await self._async_set_clock(self._client, "requested")
         except (BleakError, TimeoutError) as err:
             raise HomeAssistantError(f"Couldn't set the Powerpal's clock: {err}") from err
+
+    async def async_refresh_power(self) -> None:
+        """Measure power now from the Powerpal's pulse timing, ahead of the next record.
+
+        Two reads: the milliseconds between the last two meter pulses, and since the last
+        one. The next minute record replaces the figure as usual.
+        """
+        if self._client is None or not self._client.is_connected:
+            raise HomeAssistantError("The Powerpal isn't connected right now")
+        if self._refresh_lock.locked():
+            # Someone else's refresh is already under way; its reading will do.
+            async with self._refresh_lock:
+                return
+        async with self._refresh_lock:
+            if self._refreshed_at is not None and time.monotonic() - self._refreshed_at < REFRESH_REUSE_S:
+                return
+            try:
+                timing = await self._client.read_pulse_timing()
+            except (BleakError, TimeoutError, PowerpalProtocolError) as err:
+                raise HomeAssistantError(f"Couldn't read the Powerpal's pulse timing: {err}") from err
+            if timing is None:
+                raise HomeAssistantError("This Powerpal doesn't report pulse timing")
+            instant = protocol.power_from_pulse_timing(timing, self.pulses_per_kwh)
+            if instant is None:
+                raise HomeAssistantError("The Powerpal hasn't seen two meter pulses yet")
+            self._refreshed_at = time.monotonic()
+            self.data.power_w = round(instant.watts, 1)
+            self.data.power_updated = self._refreshed_at
+            self.data.power_measured_over_s = instant.measured_over_s
+            self.data.power_source = "since_last_pulse" if instant.ceiling else "pulse_interval"
+            _LOGGER.debug(
+                "%s: Refreshed power: %s W over %.3f s%s",
+                self.address,
+                self.data.power_w,
+                instant.measured_over_s,
+                " (ceiling)" if instant.ceiling else "",
+            )
+            self.async_update_listeners()
 
     @callback
     def _async_on_advertisement(
@@ -393,6 +454,12 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
     @callback
     def _async_midnight(self, now: datetime) -> None:
         if self.energy.roll_day(now.date()):
+            self._save()
+            self.async_update_listeners()
+
+    @callback
+    def _async_half_hour(self, now: datetime) -> None:
+        if self.energy.roll_interval(interval_start_of(int(now.timestamp()))):
             self._save()
             self.async_update_listeners()
 
@@ -658,6 +725,11 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
         self._report_recovered_stall()
         if not self.persistent:
             return
+        # Power would otherwise wait up to a minute for the first live reading.
+        try:
+            await self.async_refresh_power()
+        except HomeAssistantError as err:
+            _LOGGER.debug("%s: No power refresh on connecting: %s", self.address, err)
 
         last_battery = time.monotonic()
         while client.is_connected and not self._disconnected.is_set():
@@ -945,6 +1017,11 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
             ir.async_delete_issue(self.hass, DOMAIN, self._silent_issue_id)
         measurement = newest.measurement
         interval = newest.interval_s
+        if interval is not None:
+            # Records sit on a one-minute grid, but the Powerpal re-stamps replayed ones
+            # by its clock offset, so a live record can follow a replayed one by 58 s.
+            # Each still covers a whole minute.
+            interval = max(1, round(interval / RECORD_INTERVAL_S)) * RECORD_INTERVAL_S
         if interval is None or interval > MAX_POWER_INTERVAL_S:
             # A gap that wasn't backfilled. Records are always one minute each, so the
             # newest one alone still gives power, provided it isn't a multi-minute batch.
@@ -952,6 +1029,8 @@ class PowerpalCoordinator(DataUpdateCoordinator[PowerpalData]):
         if interval:
             self.data.power_w = round(measurement.pulses / self.pulses_per_kwh * 3_600_000 / interval, 1)
             self.data.power_updated = time.monotonic()
+            self.data.power_measured_over_s = interval
+            self.data.power_source = "record"
         self.data.last_pulses = measurement.pulses
         self._last_record_wall = time.time()
         self.data.last_record = dt_util.utc_from_timestamp(measurement.timestamp)

@@ -27,9 +27,15 @@ def _char(short: str) -> str:
 
 
 # Live readings and history replies both arrive here as notifications, one record each.
+# Never read it: a read returns the last finished record (never the minute in progress)
+# and makes the Powerpal notify that record again, a duplicate that upsets the clock
+# offset estimate. Seen on hardware, 2026-12-04.
 CHAR_MEASUREMENT = _char("0001")
 # Write a (start, end) window to have that stored history replayed on CHAR_MEASUREMENT.
 CHAR_MEASUREMENT_ACCESS = _char("0002")
+# Milliseconds between the last two meter pulses, so the power right now. Notifies on
+# each pulse too, but throttled by the connection interval, so it's read instead.
+CHAR_PULSE_INTERVAL = _char("0003")
 # Not a clock: it reads back the last value written, so it can only set the time.
 CHAR_TIME = _char("0004")
 # (oldest, newest) timestamps of the stored history.
@@ -41,6 +47,9 @@ CHAR_API_KEY = _char("0009")
 CHAR_SERIAL = _char("0010")
 # Must be written with the pairing code before anything else in the service answers.
 CHAR_PAIRING_CODE = _char("0011")
+# Milliseconds since the last meter pulse. Longer than the interval means the load
+# has dropped since, and bounds the power from above.
+CHAR_MILLIS_SINCE_LAST_PULSE = _char("0012")
 # Minutes between live measurement notifications. Only byte 0 is significant.
 CHAR_READING_BATCH_SIZE = _char("0013")
 
@@ -73,6 +82,46 @@ class HistoryRange:
 
     oldest: int
     newest: int
+
+
+@dataclass(frozen=True, slots=True)
+class PulseTiming:
+    """What the Powerpal knows about its latest meter pulses, in milliseconds."""
+
+    # Between the last two pulses.
+    interval_ms: int
+    # Since the last one.
+    since_last_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class InstantPower:
+    """Power worked out from pulse timing, and what it rests on."""
+
+    watts: float
+    # The span the figure was measured over, in seconds.
+    measured_over_s: float
+    # True when no pulse has come for longer than the last interval: the figure is then
+    # the most the load can be, not what it is.
+    ceiling: bool
+
+
+def power_from_pulse_timing(timing: PulseTiming, pulses_per_kwh: float) -> InstantPower | None:
+    """Power now, from the time between pulses.
+
+    One pulse is 1/pulses_per_kwh kWh, so the interval between two gives the power at
+    that moment. If it's been longer than that since the last pulse, the load has
+    dropped and the elapsed time is the better basis: no pulse for 12 s at 1000
+    pulses/kWh means at most 300 W.
+    """
+    span_ms = max(timing.interval_ms, timing.since_last_ms)
+    if span_ms <= 0 or pulses_per_kwh <= 0:
+        return None
+    return InstantPower(
+        watts=3_600_000_000 / (pulses_per_kwh * span_ms),
+        measured_over_s=span_ms / 1000,
+        ceiling=timing.since_last_ms > timing.interval_ms,
+    )
 
 
 def encode_pairing_code(code: int) -> bytes:

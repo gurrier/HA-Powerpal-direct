@@ -81,12 +81,17 @@ async def test_setup_streams_readings_into_entities(
         assert hass.states.get("binary_sensor.powerpal_00002ba7_connectivity").state == "on"
         assert hass.states.get("sensor.powerpal_00002ba7_total_energy").state == "2.015"
         assert hass.states.get("sensor.powerpal_00002ba7_battery").state == "87"
-        assert hass.states.get("sensor.powerpal_00002ba7_power").state == "300.0"
+        # Connecting refreshes Power from the pulse timing, ahead of the first reading.
+        power = hass.states.get("sensor.powerpal_00002ba7_power")
+        assert power.state == "7708.8"
+        assert power.attributes["measured_over"] == "0.47 s between the last two pulses"
 
         device.client.notify(Measurement(T0, 10))
         await hass.async_block_till_done()
         assert hass.states.get("sensor.powerpal_00002ba7_total_energy").state == "2.025"
-        assert hass.states.get("sensor.powerpal_00002ba7_power").state == "600.0"
+        power = hass.states.get("sensor.powerpal_00002ba7_power")
+        assert power.state == "600.0"
+        assert power.attributes["measured_over"] == "1 min"
         # The gateway's per-reading sensors, which the Powerpal cloud upload uses.
         assert hass.states.get("sensor.powerpal_00002ba7_pulses").state == "10"
         assert hass.states.get("sensor.powerpal_00002ba7_watt_hours").state == "10"

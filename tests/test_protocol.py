@@ -63,3 +63,21 @@ def test_single_byte() -> None:
     assert protocol.decode_single_byte(b"\x09") == 9
     with pytest.raises(protocol.PowerpalProtocolError):
         protocol.decode_single_byte(b"\x09\x00")
+
+
+def test_power_from_pulse_timing() -> None:
+    # The charger: 467 ms between pulses at 1000 pulses/kWh.
+    instant = protocol.power_from_pulse_timing(protocol.PulseTiming(467, 359), 1000)
+    assert instant is not None
+    assert instant.watts == pytest.approx(7708.8, abs=0.1)
+    assert (instant.measured_over_s, instant.ceiling) == (0.467, False)
+
+
+def test_power_from_pulse_timing_bounded_by_the_time_since_the_last_pulse() -> None:
+    instant = protocol.power_from_pulse_timing(protocol.PulseTiming(7103, 12000), 1000)
+    assert instant is not None
+    assert (instant.watts, instant.measured_over_s, instant.ceiling) == (300.0, 12.0, True)
+
+
+def test_power_from_pulse_timing_with_no_pulses_yet() -> None:
+    assert protocol.power_from_pulse_timing(protocol.PulseTiming(0, 0), 1000) is None

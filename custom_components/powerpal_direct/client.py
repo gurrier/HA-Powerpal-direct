@@ -17,7 +17,7 @@ from bleak_retry_connector import BleakClientWithServiceCache, establish_connect
 
 from . import protocol
 from .bluez_agent import pairing_agent
-from .protocol import HistoryRange, Measurement
+from .protocol import HistoryRange, Measurement, PulseTiming
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -295,6 +295,16 @@ class PowerpalClient:
             except (BleakError, TimeoutError) as err:
                 # Battery is re-read periodically anyway.
                 _LOGGER.debug("%s: Battery notifications unavailable: %s", address, err)
+
+    async def read_pulse_timing(self) -> PulseTiming | None:
+        """The Powerpal's latest pulse timing, or None if this firmware doesn't offer it."""
+        client = self._require_client()
+        for char in (protocol.CHAR_PULSE_INTERVAL, protocol.CHAR_MILLIS_SINCE_LAST_PULSE):
+            if client.services.get_characteristic(char) is None:
+                return None
+        interval = await self._read(protocol.CHAR_PULSE_INTERVAL)
+        since_last = await self._read(protocol.CHAR_MILLIS_SINCE_LAST_PULSE)
+        return PulseTiming(protocol.decode_uint32(interval), protocol.decode_uint32(since_last))
 
     async def request_history(self, start: int, end: int) -> None:
         """Ask for stored records in [start, end]; they arrive as measurement notifications."""

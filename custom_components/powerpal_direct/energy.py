@@ -29,6 +29,16 @@ CLOCK_RESET_THRESHOLD_S = 24 * 3600
 # re-aligns on reconnecting (seen on a real one: 12:33:00 came back as 12:33:01).
 MIN_RECORD_SPACING_S = 30
 
+# Demand tariffs bill the highest half-hour average, so energy is also booked by the
+# half hour each record's own timestamp falls in. Half hours start on the clock, which
+# is the same instant in every time zone whose offset is a whole or half hour.
+INTERVAL_S = 1800
+
+
+def interval_start_of(timestamp: int) -> int:
+    """The start of the half hour a timestamp falls in."""
+    return timestamp - timestamp % INTERVAL_S
+
 
 @dataclass(slots=True)
 class EnergyState:
@@ -40,6 +50,13 @@ class EnergyState:
     daily_date: str | None = None
     # Timestamp of the newest record already counted.
     watermark: int | None = None
+    # The current half hour (its start timestamp) and the pulses booked to it so far.
+    interval_start: int | None = None
+    interval_pulses: int = 0
+    # The half hour before it. Kept apart because its last minute's record arrives after
+    # the boundary, and a catch-up can bring more of it later still.
+    last_interval_start: int | None = None
+    last_interval_pulses: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -54,6 +71,10 @@ class EnergyState:
             daily_date=data.get("daily_date"),
             # 0 was saved by 0.1.0 when the Powerpal reported an empty history; it means none.
             watermark=data.get("watermark") or None,
+            interval_start=data.get("interval_start"),
+            interval_pulses=int(data.get("interval_pulses", 0)),
+            last_interval_start=data.get("last_interval_start"),
+            last_interval_pulses=data.get("last_interval_pulses"),
         )
 
 
@@ -114,6 +135,7 @@ class EnergyAccumulator:
         self.roll_day(record_date)
         if state.daily_date == record_date.isoformat():
             state.daily_pulses += measurement.pulses
+        self._book_interval(measurement)
 
         state.total_pulses += measurement.pulses
         state.watermark = measurement.timestamp
@@ -127,3 +149,33 @@ class EnergyAccumulator:
         state.daily_date = today.isoformat()
         state.daily_pulses = 0
         return True
+
+    def roll_interval(self, start: int) -> bool:
+        """Start a new half hour at `start` if it's later than the current one.
+
+        Called by the clock at each boundary as well as by records, so the live figure
+        resets on time even before the boundary minute's record has arrived.
+        """
+        state = self.state
+        if state.interval_start is not None and start <= state.interval_start:
+            return False
+        if state.interval_start is not None and start == state.interval_start + INTERVAL_S:
+            state.last_interval_start, state.last_interval_pulses = state.interval_start, state.interval_pulses
+        else:
+            # Nothing is known about the half hour just gone (first run, or an outage
+            # spanning more than one). A catch-up can still fill it in.
+            state.last_interval_start, state.last_interval_pulses = start - INTERVAL_S, 0
+        state.interval_start = start
+        state.interval_pulses = 0
+        return True
+
+    def _book_interval(self, measurement: Measurement) -> None:
+        """Book a record to the half hour its own timestamp falls in."""
+        state = self.state
+        start = interval_start_of(measurement.timestamp)
+        self.roll_interval(start)
+        if start == state.interval_start:
+            state.interval_pulses += measurement.pulses
+        elif start == state.last_interval_start and state.last_interval_pulses is not None:
+            state.last_interval_pulses += measurement.pulses
+        # Older than that: it's in the totals, and the half hour it belongs to is gone.

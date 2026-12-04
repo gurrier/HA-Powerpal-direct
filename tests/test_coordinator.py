@@ -14,6 +14,7 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
@@ -27,7 +28,7 @@ from custom_components.powerpal_direct.const import (
 )
 from custom_components.powerpal_direct.coordinator import PowerpalCoordinator, _describe_gap
 from custom_components.powerpal_direct.energy import EnergyState
-from custom_components.powerpal_direct.protocol import HistoryRange, Measurement
+from custom_components.powerpal_direct.protocol import HistoryRange, Measurement, PulseTiming
 
 from .fakes import ADDRESS, BLE_DEVICE, PAIRING_CODE, T0, FakeClient, FakePowerpal, until
 
@@ -603,5 +604,137 @@ async def test_silent_connections_raise_a_repair_issue_cleared_by_a_reading(
     device.client.notify(Measurement(device.history_range.newest + 60, 3))
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
     assert coordinator._silent_sessions == 0
+    await device.client.disconnect()
+    await asyncio.wait_for(session, 1)
+
+
+async def test_refresh_needs_a_connection(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass)
+    with pytest.raises(HomeAssistantError, match="isn't connected"):
+        await coordinator.async_refresh_power()
+
+
+async def test_refresh_measures_power_from_the_pulse_interval(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass)
+    coordinator.energy.state = EnergyState(watermark=device.history_range.newest)
+    session = asyncio.create_task(coordinator._async_session(BLE_DEVICE))
+    await until(lambda: coordinator.data.connected)
+    listener = MagicMock()
+    coordinator.async_add_listener(listener)
+
+    # Connecting refreshed already: 467 ms between pulses at 1000 pulses/kWh is 7708.8 W.
+    assert device.pulse_timing_reads == 1
+    assert coordinator.data.power_w == 7708.8
+    assert coordinator.data.power_measured_over_s == 0.467
+    assert coordinator.data.power_source == "pulse_interval"
+    assert coordinator.power_available
+
+    with patch(f"{COORDINATOR}.REFRESH_REUSE_S", 0):
+        device.pulse_timing = PulseTiming(interval_ms=500, since_last_ms=100)
+        await coordinator.async_refresh_power()
+    assert coordinator.data.power_w == 7200.0
+    assert listener.call_count == 1
+
+    # The next minute record takes over again, as usual.
+    newest = device.history_range.newest
+    device.client.notify(Measurement(newest + 60, 127))
+    assert coordinator.data.power_w == 7620.0
+    assert coordinator.data.power_measured_over_s == 60
+    assert coordinator.data.power_source == "record"
+
+    await device.client.disconnect()
+    await asyncio.wait_for(session, 1)
+
+
+async def test_refresh_after_the_load_dropped_gives_a_ceiling(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass, poll_interval=15)
+    await coordinator._async_session(BLE_DEVICE)
+    # The last two pulses were 7.1 s apart, but it's been 12 s since the last one.
+    device.pulse_timing = PulseTiming(interval_ms=7103, since_last_ms=12000)
+
+    await coordinator.async_refresh_power()
+    assert coordinator.data.power_w == 300.0
+    assert coordinator.data.power_measured_over_s == 12.0
+    assert coordinator.data.power_source == "since_last_pulse"
+
+
+async def test_refresh_soon_after_another_keeps_that_reading(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass, poll_interval=15)
+    await coordinator._async_session(BLE_DEVICE)
+
+    await coordinator.async_refresh_power()
+    device.pulse_timing = PulseTiming(interval_ms=7103, since_last_ms=100)
+    await coordinator.async_refresh_power()
+    assert device.pulse_timing_reads == 1
+    assert coordinator.data.power_w == 7708.8
+
+    with patch(f"{COORDINATOR}.REFRESH_REUSE_S", 0):
+        await coordinator.async_refresh_power()
+    assert device.pulse_timing_reads == 2
+    assert coordinator.data.power_w == 506.8
+
+
+async def test_refresh_on_firmware_without_pulse_timing(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass, poll_interval=15)
+    await coordinator._async_session(BLE_DEVICE)
+    device.pulse_timing = None
+    with pytest.raises(HomeAssistantError, match="doesn't report pulse timing"):
+        await coordinator.async_refresh_power()
+    assert coordinator.data.power_w is None  # nothing was invented
+
+
+async def test_a_record_restamped_a_few_seconds_off_still_covers_a_minute(
+    hass: HomeAssistant, device: FakePowerpal
+) -> None:
+    coordinator = make_coordinator(hass)
+    coordinator.energy.state = EnergyState(watermark=device.history_range.newest)
+    session = asyncio.create_task(coordinator._async_session(BLE_DEVICE))
+    await until(lambda: coordinator.data.connected)
+
+    # Replayed history is re-stamped by the clock offset, so the live record that follows
+    # it can be 58 s later. Its 128 pulses are still a minute's worth: 7680 W, not 7944.8.
+    device.client.notify(Measurement(device.history_range.newest + 58, 128))
+    assert coordinator.data.power_w == 7680.0
+    assert coordinator.data.power_measured_over_s == 60
+
+    await device.client.disconnect()
+    await asyncio.wait_for(session, 1)
+
+
+async def test_half_hour_rolls_on_the_clock(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass, poll_interval=15)
+    coordinator.energy.state = EnergyState(watermark=T0 - 300)
+    await coordinator._async_session(BLE_DEVICE)
+    listener = MagicMock()
+    coordinator.async_add_listener(listener)
+    start = coordinator.energy.state.interval_start
+    assert start is not None and coordinator.half_hour_kwh > 0
+
+    coordinator._async_half_hour(dt_util.utc_from_timestamp(start + 1800))
+    assert coordinator.energy.state.interval_start == start + 1800
+    assert coordinator.half_hour_kwh == 0
+    assert coordinator.last_half_hour_kwh is not None and coordinator.last_half_hour_kwh > 0
+    assert listener.call_count == 1
+    # The same boundary again changes nothing.
+    coordinator._async_half_hour(dt_util.utc_from_timestamp(start + 1800))
+    assert listener.call_count == 1
+
+
+async def test_polling_visits_do_not_refresh(hass: HomeAssistant, device: FakePowerpal) -> None:
+    coordinator = make_coordinator(hass, poll_interval=15)
+    await coordinator._async_session(BLE_DEVICE)
+    assert device.pulse_timing_reads == 0
+
+
+async def test_connecting_without_pulse_timing_still_streams(hass: HomeAssistant, device: FakePowerpal) -> None:
+    device.pulse_timing = None
+    coordinator = make_coordinator(hass)
+    coordinator.energy.state = EnergyState(watermark=device.history_range.newest)
+    session = asyncio.create_task(coordinator._async_session(BLE_DEVICE))
+    await until(lambda: coordinator.data.connected)
+    assert coordinator.data.power_w is None
+
+    device.client.notify(Measurement(device.history_range.newest + 60, 2))
+    assert coordinator.data.power_w == 120.0
     await device.client.disconnect()
     await asyncio.wait_for(session, 1)

@@ -162,3 +162,26 @@ async def test_link_dropping_during_auth_is_transient_not_a_bad_code(bleak_clien
     with pytest.raises(BleakError) as raised:
         await client.authenticate()
     assert not isinstance(raised.value, PowerpalAuthError)
+
+
+async def test_read_pulse_timing_reads_both_characteristics(bleak_client: MagicMock) -> None:
+    client = PowerpalClient(BLE_DEVICE, PAIRING_CODE)
+    await client.connect()
+    bleak_client.read_gatt_char.side_effect = [bytearray(b"\xd3\x01\x00\x00"), bytearray(b"\x67\x01\x00\x00")]
+
+    timing = await client.read_pulse_timing()
+
+    assert timing == protocol.PulseTiming(interval_ms=467, since_last_ms=359)
+    assert [call.args[0] for call in bleak_client.read_gatt_char.await_args_list] == [
+        protocol.CHAR_PULSE_INTERVAL,
+        protocol.CHAR_MILLIS_SINCE_LAST_PULSE,
+    ]
+
+
+async def test_read_pulse_timing_without_the_characteristics(bleak_client: MagicMock) -> None:
+    client = PowerpalClient(BLE_DEVICE, PAIRING_CODE)
+    await client.connect()
+    bleak_client.services.get_characteristic.return_value = None
+
+    assert await client.read_pulse_timing() is None
+    bleak_client.read_gatt_char.assert_not_awaited()

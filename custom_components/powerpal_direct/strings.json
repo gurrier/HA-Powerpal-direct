@@ -88,6 +88,9 @@
       "daily_energy": {
         "name": "Daily Energy"
       },
+      "half_hour_energy": {
+        "name": "Half-Hour Energy"
+      },
       "led_sensitivity": {
         "name": "LED Sensitivity"
       },
@@ -134,6 +137,9 @@
       },
       "set_time": {
         "name": "Set Clock"
+      },
+      "refresh": {
+        "name": "Refresh"
       }
     },
     "switch": {

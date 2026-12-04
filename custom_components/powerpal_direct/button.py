@@ -36,6 +36,13 @@ BUTTONS: tuple[PowerpalButtonDescription, ...] = (
         entity_registry_enabled_default=False,
         press_fn=lambda c: c.async_set_device_time(),
     ),
+    # Measures power now from the Powerpal's pulse timing, rather than waiting for the
+    # next minute's record. A control, not a diagnostic: automations press it.
+    PowerpalButtonDescription(
+        key="refresh",
+        translation_key="refresh",
+        press_fn=lambda c: c.async_refresh_power(),
+    ),
 )
 
 

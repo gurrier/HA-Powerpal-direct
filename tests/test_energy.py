@@ -119,3 +119,63 @@ def test_shift_watermark_with_nothing_counted_yet() -> None:
     acc = EnergyAccumulator(EnergyState(), TZ)
     acc.shift_watermark(60)
     assert acc.watermark is None
+
+
+def test_records_book_to_their_own_half_hour() -> None:
+    acc = EnergyAccumulator(EnergyState(), TZ)
+    acc.add(Measurement(ts(2026, 10, 14, 12, 28), 5))
+    acc.add(Measurement(ts(2026, 10, 14, 12, 29), 7))
+    state = acc.state
+    assert state.interval_start == ts(2026, 10, 14, 12, 0)
+    assert state.interval_pulses == 12
+    assert state.last_interval_pulses == 0  # nothing known about the one before
+
+    acc.add(Measurement(ts(2026, 10, 14, 12, 30), 3))
+    assert state.interval_start == ts(2026, 10, 14, 12, 30)
+    assert state.interval_pulses == 3
+    assert (state.last_interval_start, state.last_interval_pulses) == (ts(2026, 10, 14, 12, 0), 12)
+
+
+def test_the_boundary_minute_arriving_after_the_clock_rolled_lands_in_its_own_half_hour() -> None:
+    acc = EnergyAccumulator(EnergyState(), TZ)
+    acc.add(Measurement(ts(2026, 10, 14, 12, 28), 5))
+    # The clock reaches 12:30:00 before the 12:29 record arrives (it comes at 12:30:13).
+    assert acc.roll_interval(ts(2026, 10, 14, 12, 30)) is True
+    assert acc.roll_interval(ts(2026, 10, 14, 12, 30)) is False
+    assert acc.state.interval_pulses == 0
+    acc.add(Measurement(ts(2026, 10, 14, 12, 29), 7))
+    assert acc.state.interval_pulses == 0
+    assert (acc.state.last_interval_start, acc.state.last_interval_pulses) == (ts(2026, 10, 14, 12, 0), 12)
+    assert acc.state.total_pulses == 12
+
+
+def test_catch_up_fills_the_previous_half_hour_but_not_older_ones() -> None:
+    acc = EnergyAccumulator(EnergyState(watermark=ts(2026, 10, 14, 11, 40)), TZ)
+    # The clock rolled twice with nothing arriving: an outage from 11:40 to 12:35.
+    acc.roll_interval(ts(2026, 10, 14, 12, 0))
+    acc.roll_interval(ts(2026, 10, 14, 12, 30))
+    assert (acc.state.last_interval_start, acc.state.last_interval_pulses) == (ts(2026, 10, 14, 12, 0), 0)
+    for minute in range(41, 60):
+        acc.add(Measurement(ts(2026, 10, 14, 11, minute), 1))
+    for minute in range(0, 30):
+        acc.add(Measurement(ts(2026, 10, 14, 12, minute), 2))
+    for minute in range(30, 35):
+        acc.add(Measurement(ts(2026, 10, 14, 12, minute), 3))
+    assert acc.state.total_pulses == 19 + 60 + 15
+    assert acc.state.last_interval_pulses == 60
+    assert acc.state.interval_pulses == 15
+
+
+def test_half_hour_state_round_trips() -> None:
+    state = EnergyState(
+        total_pulses=1,
+        watermark=2,
+        interval_start=1800,
+        interval_pulses=3,
+        last_interval_start=0,
+        last_interval_pulses=4,
+    )
+    assert EnergyState.from_dict(state.as_dict()) == state
+    # Saved by a version without the half-hour fields.
+    old = EnergyState.from_dict({"total_pulses": 1, "daily_pulses": 0, "daily_date": None, "watermark": 2})
+    assert (old.interval_start, old.interval_pulses, old.last_interval_pulses) == (None, 0, None)
